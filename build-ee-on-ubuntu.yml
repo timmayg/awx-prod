@@ -5,7 +5,7 @@
   become: false
 
   vars:
-    # ee_build_enabled: true #false 
+    # ee_build_enabled: #false  #true 
     ee_build_enabled: false
     ee_builder_executable: /home/timmay/ans_builder_env/bin/ansible-builder
     ee_repo_url: https://github.com/timmayg/timmay-prod.git

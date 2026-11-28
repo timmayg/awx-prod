@@ -1,0 +1,110 @@
+---
+- name: Check the EE builder and optionally build a local candidate
+  hosts: ubuntu-05
+  gather_facts: false
+  become: false
+
+  vars:
+    ee_build_enabled: false
+    ee_builder_executable: /home/timmay/ans_builder_env/bin/ansible-builder
+    ee_repo_url: https://github.com/timmayg/timmay-prod.git
+    ee_repo_version: main
+    ee_definition_file: execution-environment.yaml
+    ee_container_runtime: podman
+    ee_local_image: "localhost/timmay-prod:{{ ee_image_tag.split(':') | last }}"
+
+  tasks:
+    - name: Verify Ansible Builder runs over SSH
+      ansible.builtin.command:
+        argv:
+          - "{{ ee_builder_executable }}"
+          - --version
+      register: ee_builder_version
+      changed_when: false
+      check_mode: false
+
+    - name: Verify the SSH user can see the local Podman base image
+      ansible.builtin.command:
+        argv:
+          - "{{ ee_container_runtime }}"
+          - image
+          - inspect
+          - --format
+          - !unsafe '{{.Id}}'
+          - localhost/awx-ee:latest
+      register: ee_base_image
+      changed_when: false
+      check_mode: false
+
+    - name: Report the builder preflight results
+      ansible.builtin.debug:
+        msg:
+          - "Ansible Builder: {{ ee_builder_version.stdout }}"
+          - "Base image ID: {{ ee_base_image.stdout }}"
+
+    - name: Build and verify a candidate locally
+      when:
+        - ee_build_enabled | bool
+        - not ansible_check_mode
+      block:
+        - name: Require a versioned candidate tag
+          ansible.builtin.assert:
+            that:
+              - ee_image_tag | default('') is match('^quay[.]io/timmayg/timmay-prod:v[0-9]+[.][0-9]+([.][0-9]+)?-rc[0-9]+$')
+            fail_msg: Set ee_image_tag to a candidate such as quay.io/timmayg/timmay-prod:v2.3-rc1.
+
+        - name: Create a private build workspace
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: ee-build-
+          register: ee_workspace
+
+        - name: Check out the EE definition and its dependencies
+          ansible.builtin.git:
+            repo: "{{ ee_repo_url }}"
+            version: "{{ ee_repo_version }}"
+            dest: "{{ ee_workspace.path }}/source"
+          register: ee_checkout
+
+        - name: Build the EE with Ansible Builder
+          ansible.builtin.command:
+            argv:
+              - "{{ ee_builder_executable }}"
+              - build
+              - --container-runtime
+              - "{{ ee_container_runtime }}"
+              - --file
+              - "{{ ee_definition_file }}"
+              - --context
+              - "{{ ee_workspace.path }}/context"
+              - --tag
+              - "{{ ee_local_image }}"
+            chdir: "{{ ee_workspace.path }}/source"
+
+        - name: Verify Ansible starts in the built image
+          ansible.builtin.command:
+            argv:
+              - "{{ ee_container_runtime }}"
+              - run
+              - --rm
+              - --pull=never
+              - --network=none
+              - "{{ ee_local_image }}"
+              - ansible
+              - --version
+          register: ee_runtime
+          changed_when: false
+
+        - name: Report the candidate and its runtime
+          ansible.builtin.debug:
+            msg:
+              - "Local image: {{ ee_local_image }}"
+              - "Source commit: {{ ee_checkout.after }}"
+              - "{{ ee_runtime.stdout_lines }}"
+
+      always:
+        - name: Remove the temporary build workspace
+          ansible.builtin.file:
+            path: "{{ ee_workspace.path }}"
+            state: absent
+          when: ee_workspace.path is defined
